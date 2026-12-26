@@ -1,0 +1,29 @@
+# Core ML & Vision-Language Backbone (Qwen3.5)
+transformers>=5.0.0
+huggingface-hub>=0.27.0
+accelerate>=1.1.0
+bitsandbytes>=0.45.0
+qwen-vl-utils>=0.0.10
+safetensors>=0.4.5
+pillow>=11.0.0
+numpy>=1.26.0
+
+# Pre-built wheels for Windows Python 3.12 (prevents C++ source build of old scikit-image)
+scikit-image>=0.24.0
+einops>=0.8.0
+onnxruntime>=1.19.0
+timm>=1.0.11
+opencv-python-headless>=4.10.0
+
+# EfficientViT-SAM (MIT HAN Lab)
+git+https://github.com/mit-han-lab/efficientvit.git
+
+# Agentic Orchestration & Tracking
+langgraph>=0.2.50
+langchain>=0.3.7
+langchain-core>=0.3.15
+mlflow>=2.18.0
+gradio>=5.0.0
+python-dotenv>=1.0.1
+
+
