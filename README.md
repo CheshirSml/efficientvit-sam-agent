@@ -25,7 +25,7 @@
 ```
 
 ### Core Engineering Objectives
-1. **Autonomous Grounding -> Segmentation Pipeline:** `Qwen3.5` locates target objects via native 2D bounding boxes (`bbox_2d`, [0..1000] normalized) and invokes `EfficientViT-SAM` to generate pixel-accurate instance masks.
+1. **Autonomous Grounding -> Segmentation Pipeline (hybrid):** `Qwen3.5-2B` (NF4) extracts the action and target categories from the instruction, then `WeVisOne-VL-2B` (NF4, Tencent, planner-only) performs precise multi-instance detection (`<ref>/<box>` tokens, [0..1000] normalized) and `EfficientViT-SAM` produces the pixel-accurate instance masks.
 2. **Intermediate Feature Reuse (Two-Level Cache):**
    - **L1 — encoder embeddings:** compute the `EfficientViT-SAM` image encoder once per image hash (`sha256`) and reuse it across multi-turn prompts and multi-object queries.
    - **L2 — IoU-aware mask cache:** finished masks are keyed by `(image_hash, box)` and matched with **Box IoU >= 0.90** instead of exact tuple equality, so repeated queries with a few pixels of box drift still hit the `0.0 ms` cache.
@@ -52,16 +52,28 @@
 | Agent_Run_1_No_SAM_Cache (12-26) | off | 504.35 ms | 0% | 0 | 8 | — | — | 4.489 GB |
 | Agent_Run_2_Cached_Embeddings_And_Masks (12-26) | on | **101.09 ms (×5.0)** | 87.5% | 0 | 8 | — | — | 4.49 GB |
 | Agent_Run_3_NativeGrounding_And_IoUCache (12-27, run `24bbf305`) | on | 103.35 ms* | 93.8% | 0 | 8 | 3 | 0.302 | 4.514 GB |
+| **Agent_Run_4_WeVisOne_Hybrid_Planner (12-27, run `f54bc4ad`)** | on | 304.53 ms* | 80.0% | **3 (turn 3 fully cache-served)** | 8 | **0** | **0.774** | **4.231 GB** |
 
-\* Run 3 re-segments targets during self-correction retries (2 planner passes per turn), so total SAM time includes both passes; per-pass latency stays in the same range as Run 2.
+\* Run 3/4 differ in planner design (see the planner benchmark below); Run 4's higher SAM total is a first-pass accounting artifact: turn 3 was served entirely from the Level-2 mask cache (0.04 ms executor), while turns 1–2 re-encoded after fresh model loads.
 
-**Latency breakdown (Run 3):** planner ≈ 6.8 s/turn, verifier ≈ 8.0 s/turn (512-token budget), SAM ≈ 12–39 ms/turn.
+**Latency breakdown (Run 4):** planner ≈ 4.0 s/turn (labels ~1.5 s + WeVisOne detection ~2.5 s), verifier ≈ 8.6 s/turn, SAM ≈ 13–280 ms/step.
 
-### ⚠️ Known Limitations (verified via controlled probe, 4 prompt variants × deterministic decoding)
+### 🧪 Planner benchmark (controlled probe, 27.12 — box IoU vs ground truth on the 800×600 scene)
 
-- `Qwen3.5-2B` grounding on this scene is **deterministic but systematically biased**: box IoU vs ground truth reaches only ~0.60–0.86, with an edge-tiling bias (the green circle's box chains to the neighboring red rectangle's right edge), and cross-turn box drift keeps IoU below the 0.90 L2-cache threshold for re-queried objects.
-- Consequence: SAM predicted IoU scores land in 0.30–0.70 instead of the >0.85 target on some shapes, even though the native `bbox_2d` prompt, cardinality rules and few-shot example cut the worst degenerate boxes.
-- **Candidate next steps:** (a) switch the planner to `Qwen/Qwen3.5-4B` (4-bit NF4, ~3.8 GB VRAM — fits the budget and is already a documented configuration); (b) deterministic color-snap box refinement between planner and SAM (cheap classical CV step on synthetic/flat-color scenes); (c) larger few-shot sets or multi-sample consensus grounding.
+| Planner | mean IoU | min IoU | avg latency/call | Peak VRAM (planner-only) | Notes |
+|---|---|---|---|---|---|
+| Qwen3.5-2B bfloat16 (was Run 1–3) | 0.605–0.723 | 0.21 | ~6.8 s | ~4.0 GB | deterministic tiling bias, cross-turn drift |
+| Qwen3.5-4B NF4 | 0.920 | 0.882 | ~12.0 s | 3.37 GB | NF4 dequant is slow on RTX 3050 |
+| **WeVisOne-VL-2B bfloat16** | 0.991 | 0.981 | **~1.5 s** | 4.68 GB | specialist grounding model (Tencent, 10.2026) |
+| **WeVisOne-VL-2B NF4 (adopted)** | **0.989** | **0.980** | **~2.0 s** | **2.19 GB** | quantization-free quality, frees VRAM for the verifier |
+
+WeVisOne is used **planner-only**: on free-form prompts it deterministically reverts to its trained grounding format (JSON verdict compliance 0/3 in probe), so the verifier stays on Qwen3.5-2B (NF4). Real-photo control (`coco_sample.png`, 640×480): 2 cats + 2 remotes detected in 2.2 s, multi-instance per category works.
+
+### ⚠️ Known Limitations
+
+- **Generalist 2B grounding ceiling (resolved by the hybrid):** the pure Qwen3.5-2B planner is deterministic but systematically biased (edge tiling, cross-turn box drift); probe evidence retained in Run 3 and the table above.
+- WeVisOne-VL is planner-only here; its own pixel decoder could replace SAM entirely, but the project thesis (EfficientViT-SAM segmentation + two-level cache) intentionally stays.
+- Verifier honesty depends on the VLM: a flawed overlay test case (mask covering ~89% of the object) is legitimately accepted — verdict quality should keep being audited on artifacts.
 
 ---
 
@@ -73,7 +85,7 @@ python app.py            # http://127.0.0.1:7860
 python app.py --smoke-test   # headless: launch + pipeline + VRAM assert (< 7.0 GB) + clean shutdown
 ```
 
-- Loads `Qwen/Qwen3.5-2B` (bfloat16) + `EfficientViT-SAM-L0` **once at startup** as module-level singletons; peak VRAM ≈ **4.5 GB** (< 7.0 GB budget).
+- Loads the **hybrid planner** (`WeVisOne-VL-2B` NF4 detection + `Qwen/Qwen3.5-2B` NF4 extraction/verification) and `EfficientViT-SAM-L0` **once at startup** as module-level singletons; peak VRAM ≈ **4.2 GB** (< 7.0 GB budget).
 - Pre-loaded multi-shape sample, custom image upload, preset multi-step instructions, and a `Enable Two-Level Embedding & Mask Cache` toggle.
 - Side-by-side Original vs Segmented output, JSON grounding plan, live telemetry (Planner/SAM/Verifier ms, encoder cache hit rate, mask cache hits, retries, peak VRAM) and the verified final answer.
 - Interactive demo runs are **not** logged to MLflow (telemetry is in-UI only, so benchmark history stays clean).
@@ -117,10 +129,15 @@ When assisting with code generation, refactoring, or debugging in this repositor
    - Inject a `sys.modules` stub for `efficientvit.models.nn.triton_rms_norm` before importing efficientvit on Windows to bypass unused Linux-only triton imports.
    - Always call `dotenv.load_dotenv()` at entrypoints to pick up `HF_TOKEN`.
    - Use `pathlib.Path` for all file paths.
-3. **EfficientViT-SAM Caching Invariant:**
+   - 4-bit loads (bitsandbytes NF4) require `device_map={"": 0}` — plain `.to(device)` does not work on quantized models.
+3. **Grounding Planner (hybrid) Rules:**
+   - `src/vision/wevisone_runtime.py` vendors the minimal detection pipeline from Tencent/WeVisOne-VL (Apache-2.0). Do NOT add the `wevisone_vl` package as a dependency: it pins `transformers==5.12.1` and would downgrade the environment.
+   - WeVisOne is planner-only (detection). It reverts to grounding-format output on any free-form prompt — never use it as the verifier.
+   - Both VLMs run 4-bit NF4; the mask-decoder sidecar path of WeVisOne is intentionally unused (EfficientViT-SAM stays the segmentation tool).
+4. **EfficientViT-SAM Caching Invariant:**
    - Always hash incoming PIL images (`sha256` of bytes/shape) in `SegmentedMemoryCache` so `predictor.set_image(image)` is skipped on cache hits, directly reusing precomputed image features for subsequent box/point prompts.
    - The Level-2 mask cache (`IoUAwareMaskCache` in `src/graph/vision_agent.py`) matches by Box IoU >= 0.90 and **must be invalidated when a self-correction retry re-runs the planner**, otherwise deterministic grounding reuses rejected masks and the retry becomes a no-op.
-4. **MLflow & Repo Hygiene (Windows Socket Rule):**
+5. **MLflow & Repo Hygiene (Windows Socket Rule):**
    - Log all benchmark runs (`latency_ms`, `encoder_cache_hit_rate`, `peak_vram_gb`, `task_success_rate`) to `sqlite:///mlflow.db`.
    - On Windows, whenever starting or documenting the MLflow tracking server, **always** pass `--workers 1` (e.g., `mlflow ui --backend-store-uri sqlite:///mlflow.db --workers 1 --port 5001`) because Uvicorn multi-worker socket sharing triggers `OSError: [WinError 10022]` on Windows.
    - Exclude `models/`, `mlflow.db`, `mlruns/`, `eval_outputs/`, `.env`, and `.venv/` via `.gitignore`.
