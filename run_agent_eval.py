@@ -1,3 +1,4 @@
+import argparse
 import os
 from pathlib import Path
 
@@ -51,6 +52,7 @@ def create_multi_object_test_scene(width: int = 800, height: int = 600) -> Image
 def run_agent_evaluation(
     vlm_model_name: str = "Qwen/Qwen3.5-2B",
     sam_model_name: str = "efficientvit-sam-l0",
+    only_runs: set[int] | None = None,
 ):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     assert device == "cuda", "CUDA GPU не обнаружена!"
@@ -77,9 +79,12 @@ def run_agent_evaluation(
     configs = [
         ("Agent_Run_1_No_SAM_Cache", False),
         ("Agent_Run_2_Cached_Embeddings_And_Masks", True),
+        ("Agent_Run_3_NativeGrounding_And_IoUCache", True),
     ]
 
-    for run_name, enable_cache in configs:
+    for run_idx, (run_name, enable_cache) in enumerate(configs, start=1):
+        if only_runs and run_idx not in only_runs:
+            continue
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
@@ -110,6 +115,8 @@ def run_agent_evaluation(
             total_verifier_ms = 0.0
             total_detected_targets = 0
             total_mask_cache_hits = 0
+            total_planner_retries = 0
+            min_sam_iou_score = 1.0
 
             for turn_idx, query in enumerate(conversation_queries, start=1):
                 print(f"\n--- Шаг диалога {turn_idx}/{len(conversation_queries)} ---")
@@ -128,6 +135,10 @@ def run_agent_evaluation(
                     "mask_cache_hits": 0,
                     "final_answer": "",
                     "verifier_latency_ms": 0.0,
+                    "verifier_verdict": {},
+                    "verifier_feedback": "",
+                    "retry_count": 0,
+                    "plan_pass_count": 0,
                 }
 
                 out_state = agent_app.invoke(state_in)
@@ -138,6 +149,9 @@ def run_agent_evaluation(
                 total_sam_ms += out_state["sam_total_latency_ms"]
                 total_verifier_ms += out_state["verifier_latency_ms"]
                 total_mask_cache_hits += out_state["mask_cache_hits"]
+                total_planner_retries += out_state["retry_count"]
+                for t in out_state["segmentation_stats"]:
+                    min_sam_iou_score = min(min_sam_iou_score, float(t["sam_iou_score"]))
 
                 print(
                     f"План VLM ({out_state['planner_latency_ms']:.1f} мс): "
@@ -148,7 +162,12 @@ def run_agent_evaluation(
                     f"emb_hits={out_state['sam_cache_hits']}, emb_misses={out_state['sam_cache_misses']}, "
                     f"mask_hits={out_state['mask_cache_hits']}"
                 )
-                print(f"Ответ верификатора ({out_state['verifier_latency_ms']:.1f} мс): {out_state['final_answer']}")
+                verdict = out_state.get("verifier_verdict", {})
+                retries_note = f", retry={out_state['retry_count']}" if out_state["retry_count"] else ""
+                print(
+                    f"Ответ верификатора ({out_state['verifier_latency_ms']:.1f} мс, "
+                    f"verified={verdict.get('verified')}{retries_note}): {out_state['final_answer']}"
+                )
 
                 step_img_path = artifacts_dir / f"{run_name}_step_{turn_idx}.png"
                 out_state["segmented_image"].save(step_img_path)
@@ -156,6 +175,19 @@ def run_agent_evaluation(
                 mlflow.log_text(
                     json.dumps(out_state["plan"], ensure_ascii=False, indent=2),
                     f"plan_step_{turn_idx}.json",
+                )
+                mlflow.log_text(
+                    json.dumps(
+                        {
+                            "verdict": {k: v for k, v in verdict.items() if k != "raw_vlm_output"},
+                            "retry_count": out_state["retry_count"],
+                            "mask_cache_hits": out_state["mask_cache_hits"],
+                            "segmentation_stats": out_state["segmentation_stats"],
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    f"verdict_step_{turn_idx}.json",
                 )
 
             peak_vram_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
@@ -165,7 +197,12 @@ def run_agent_evaluation(
             print(f"\n>>> ИТОГИ {run_name} <<<")
             print(f"Суммарное время SAM за 3 шага: {total_sam_ms:.2f} мс")
             print(f"Encoder Cache Hit Rate: {emb_hit_rate*100:.1f}% | Mask Cache Hits: {total_mask_cache_hits}")
-            print(f"Всего сегментировано объектов: {total_detected_targets} | Пик VRAM: {peak_vram_gb:.3f} ГБ")
+            print(
+                f"Всего сегментировано объектов: {total_detected_targets} | "
+                f"Пик VRAM: {peak_vram_gb:.3f} ГБ | "
+                f"Planner retries: {total_planner_retries} | "
+                f"Min SAM IoU score: {min_sam_iou_score:.3f}"
+            )
 
             mlflow.log_metrics({
                 "peak_vram_gb": round(peak_vram_gb, 3),
@@ -175,7 +212,25 @@ def run_agent_evaluation(
                 "encoder_cache_hit_rate": round(emb_hit_rate, 3),
                 "mask_cache_hits": total_mask_cache_hits,
                 "total_detected_targets": total_detected_targets,
+                "min_sam_iou_score": round(min_sam_iou_score, 3),
+                "planner_retries_total": total_planner_retries,
             })
 
 if __name__ == "__main__":
-    run_agent_evaluation()
+    parser = argparse.ArgumentParser(
+        description="End-to-end evaluation of the EfficientViT-SAM + Qwen3.5 LangGraph agent"
+    )
+    parser.add_argument(
+        "--runs",
+        type=str,
+        default="all",
+        help="Which agent configs to run: 'all' or comma-separated indices (e.g. '3' or '1,3')",
+    )
+    args = parser.parse_args()
+
+    if args.runs.strip().lower() == "all":
+        only_runs = None
+    else:
+        only_runs = {int(v) for v in args.runs.split(",") if v.strip()}
+
+    run_agent_evaluation(only_runs=only_runs)

@@ -10,6 +10,13 @@ from langgraph.graph import StateGraph, END
 from src.vision.sam_engine import CachedEfficientViTSAM
 from src.vision.vlm_backbone import Qwen35VisionPlanner
 
+# Self-correction: retry планировщика, если SAM-скор ниже порога уверенности
+# или верификатор не подтвердил качество масок. Максимум 1 повтор.
+SAM_IOU_RETRY_THRESHOLD = 0.70
+MASK_CACHE_IOU_THRESHOLD = 0.90
+MAX_PLANNER_RETRIES = 1
+
+
 class VisionAgentState(TypedDict):
     """Состояние визуального агента LangGraph."""
     image: Image.Image
@@ -30,6 +37,63 @@ class VisionAgentState(TypedDict):
     # Результаты узла 3 (Visual Self-Verifier)
     final_answer: str
     verifier_latency_ms: float
+    verifier_verdict: dict
+    verifier_feedback: str
+
+    # Self-correction loop: сколько раз планировщик уже перезапускался с feedback
+    retry_count: int
+    plan_pass_count: int
+
+
+def box_iou(box_a, box_b) -> float:
+    """Стандартный Box IoU для боксов [x1, y1, x2, y2]."""
+    ax1, ay1, ax2, ay2 = map(float, box_a)
+    bx1, by1, bx2, by2 = map(float, box_b)
+
+    inter_x1, inter_y1 = max(ax1, bx1), max(ay1, by1)
+    inter_x2, inter_y2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0.0, inter_x2 - inter_x1) * max(0.0, inter_y2 - inter_y1)
+
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    union = area_a + area_b - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+class IoUAwareMaskCache:
+    """
+    Кэш второго уровня: хранит готовые маски по ключу (image_hash, box).
+    VLM-боксы могут дрейфовать на несколько пикселей между репликами диалога,
+    поэтому входящий запрос матчится с кэшем по Box IoU >= threshold,
+    а не по точному целочисленному равенству кортежей.
+    """
+
+    def __init__(self, iou_threshold: float = MASK_CACHE_IOU_THRESHOLD):
+        self.iou_threshold = float(iou_threshold)
+        # image_hash -> [(cached_box_xyxy, seg_out), ...]
+        self._store: dict[str, list[tuple[list[float], dict]]] = {}
+
+    def get(self, image_hash: str, box_xyxy) -> dict | None:
+        best_seg = None
+        best_iou = 0.0
+        for cached_box, seg_out in self._store.get(image_hash, []):
+            iou = box_iou(box_xyxy, cached_box)
+            if iou > best_iou:
+                best_iou = iou
+                best_seg = seg_out
+        return best_seg if best_iou >= self.iou_threshold else None
+
+    def put(self, image_hash: str, box_xyxy, seg_out: dict) -> None:
+        self._store.setdefault(image_hash, []).append(
+            ([float(v) for v in box_xyxy], seg_out)
+        )
+
+    def clear(self) -> None:
+        self._store.clear()
+
+    def __len__(self) -> int:
+        return sum(len(entries) for entries in self._store.values())
+
 
 def render_segmentation_overlay(
     image: Image.Image,
@@ -93,14 +157,19 @@ def render_segmentation_overlay(
 
     return Image.fromarray(canvas)
 
+
 def build_efficient_vision_agent(
     vlm: Qwen35VisionPlanner,
     sam_engine: CachedEfficientViTSAM,
+    mask_cache: IoUAwareMaskCache | None = None,
 ):
-    """Собирает 3-узловой визуальный граф на базе LangGraph с двухуровневым кешированием."""
-
-    # Кэш второго уровня: хранит готовые маски по ключу (image_hash, box_rounded)
-    mask_result_cache: dict[tuple[str, tuple[int, int, int, int]], dict] = {}
+    """
+    Собирает визуальный граф на базе LangGraph с двухуровневым кешированием и
+    self-correction петлей: после верификатора условное ребро может вернуть
+    управление в планировщик (максимум 1 retry) с пространственным feedback.
+    """
+    if mask_cache is None:
+        mask_cache = IoUAwareMaskCache()
 
     def _get_image_hash(img: Image.Image) -> str:
         arr = np.array(img.convert("RGB"))
@@ -110,13 +179,28 @@ def build_efficient_vision_agent(
         return h.hexdigest()
 
     def vlm_grounding_planner(state: VisionAgentState) -> dict:
+        feedback = state.get("verifier_feedback") or ""
+        # Считаем каждый запуск планировщика: retry_count = число выполненных повторов.
+        # Считаем проходы, а не наличие feedback: retry может быть вызван низким
+        # SAM-score при verified=True, когда feedback пуст.
+        plan_pass_count = int(state.get("plan_pass_count", 0)) + 1
+
+        if feedback:
+            # Retry-проход: боксы пересчитываются заново. Инвалидируем L2-кэш масок,
+            # иначе детерминированный планировщик вернёт те же боксы, IoU-матчинг
+            # подтянет отклонённые маски из кэша и self-correction станет no-op.
+            mask_cache.clear()
+
         plan, latency_ms = vlm.plan_and_ground(
             image=state["image"],
             user_query=state["user_query"],
+            refine_feedback=feedback or None,
         )
         return {
             "plan": plan,
             "planner_latency_ms": latency_ms,
+            "retry_count": plan_pass_count - 1,
+            "plan_pass_count": plan_pass_count,
         }
 
     def efficientvit_sam_executor(state: VisionAgentState) -> dict:
@@ -139,14 +223,16 @@ def build_efficient_vision_agent(
 
         for target in targets:
             box = target["box_xyxy"]
-            box_key = (img_hash, tuple(int(round(v)) for v in box))
 
-            if box_key in mask_result_cache:
-                seg_out = mask_result_cache[box_key]
+            # L2-кэш: матчинг по Box IoU >= 0.90 вместо точного равенства,
+            # чтобы повторные запросы с дрейфом боксов на пиксели попадали в кэш.
+            cached_seg = mask_cache.get(img_hash, box)
+            if cached_seg is not None:
+                seg_out = cached_seg
                 mask_hits += 1
             else:
                 seg_out = sam_engine.segment_box(image=image, box_xyxy=box)
-                mask_result_cache[box_key] = seg_out
+                mask_cache.put(img_hash, box, seg_out)
 
             raw_results.append({
                 "label": target["label"],
@@ -183,16 +269,41 @@ def build_efficient_vision_agent(
         }
 
     def visual_verifier_responder(state: VisionAgentState) -> dict:
-        answer, latency_ms = vlm.verify_and_respond(
+        verdict, latency_ms = vlm.verify_and_respond(
             original_image=state["image"],
             segmented_image=state["segmented_image"],
             user_query=state["user_query"],
             segmentation_stats=state["segmentation_stats"],
         )
         return {
-            "final_answer": answer,
+            "final_answer": verdict["final_answer"],
             "verifier_latency_ms": latency_ms,
+            "verifier_verdict": verdict,
+            "verifier_feedback": verdict.get("feedback", ""),
         }
+
+    def route_after_verifier(state: VisionAgentState) -> str:
+        """
+        Условное ребро self-correction: если SAM-уверенность упала ниже порога
+        или верификатор отклонил маски — возврат в планировщик с feedback
+        (не более MAX_PLANNER_RETRIES повторов).
+        """
+        verdict = state.get("verifier_verdict") or {}
+        stats = state.get("segmentation_stats") or []
+        min_sam_score = min(
+            (float(t.get("sam_iou_score", 1.0)) for t in stats),
+            default=1.0,
+        )
+        needs_fix = (
+            min_sam_score < SAM_IOU_RETRY_THRESHOLD
+            or not verdict.get("verified", True)
+        )
+        # Проход 1..MAX_PLANNER_RETRIES ещё может породить повтор,
+        # проход MAX_PLANNER_RETRIES + 1 — финальный.
+        plan_pass_count = int(state.get("plan_pass_count", 1))
+        if needs_fix and plan_pass_count <= MAX_PLANNER_RETRIES:
+            return "retry"
+        return "finish"
 
     workflow = StateGraph(VisionAgentState)
     workflow.add_node("vlm_grounding_planner", vlm_grounding_planner)
@@ -202,6 +313,10 @@ def build_efficient_vision_agent(
     workflow.set_entry_point("vlm_grounding_planner")
     workflow.add_edge("vlm_grounding_planner", "efficientvit_sam_executor")
     workflow.add_edge("efficientvit_sam_executor", "visual_verifier_responder")
-    workflow.add_edge("visual_verifier_responder", END)
+    workflow.add_conditional_edges(
+        "visual_verifier_responder",
+        route_after_verifier,
+        {"retry": "vlm_grounding_planner", "finish": END},
+    )
 
     return workflow.compile()
