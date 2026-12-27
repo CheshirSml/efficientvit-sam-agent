@@ -22,6 +22,8 @@ from dotenv import load_dotenv
 
 from src.vision.sam_engine import CachedEfficientViTSAM
 from src.vision.vlm_backbone import Qwen35VisionPlanner
+from src.vision.hybrid_planner import HybridVisionPlanner
+from src.vision.wevisone_runtime import load_wevisone_planner
 from src.graph.vision_agent import build_efficient_vision_agent, IoUAwareMaskCache
 from run_agent_eval import create_multi_object_test_scene
 
@@ -36,7 +38,7 @@ PRESET_INSTRUCTIONS = [
 ]
 
 # Модульные синглтоны: модели грузятся РОВНО один раз за жизненный цикл приложения
-_vlm: Qwen35VisionPlanner | None = None
+_vlm: HybridVisionPlanner | None = None
 _sam_engine: CachedEfficientViTSAM | None = None
 _mask_cache: IoUAwareMaskCache | None = None
 _agent_app = None
@@ -46,13 +48,19 @@ def load_models_once(
     vlm_model_name: str = "Qwen/Qwen3.5-2B",
     sam_model_name: str = "efficientvit-sam-l0",
 ):
-    """Singleton-загрузка Qwen3.5-2B (bfloat16) + EfficientViT-SAM-L0; повторные вызовы бесплатны."""
+    """
+    Singleton-загрузка гибридного планировщика (WeVisOne-VL-2B NF4 детекция +
+    Qwen3.5-2B NF4 extraction/verification) и EfficientViT-SAM-L0 один раз на весь
+    жизненный цикл приложения; повторные вызовы бесплатны.
+    """
     global _vlm, _sam_engine, _mask_cache, _agent_app
     if _agent_app is not None:
         return _vlm, _sam_engine, _mask_cache, _agent_app
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    _vlm = Qwen35VisionPlanner(model_name=vlm_model_name, device=device)
+    qwen_vlm = Qwen35VisionPlanner(model_name=vlm_model_name, device=device, quantize_4bit=True)
+    wv_model, wv_processor = load_wevisone_planner(device=device)
+    _vlm = HybridVisionPlanner(qwen_vlm, wv_model, wv_processor)
     _sam_engine = CachedEfficientViTSAM(
         model_name=sam_model_name, device=device, enable_cache=True
     )
