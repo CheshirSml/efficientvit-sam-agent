@@ -37,7 +37,7 @@
 
 ---
 
-## 📊 Verified Results (MLflow, `sqlite:///mlflow.db`, experiment `EfficientML_EfficientViT_SAM_Agent`)
+## 📊 Verified Results 
 
 ### Stage 1 — SAM micro-benchmark (`baseline_sam_bench.py`, synthetic 1024×1024 scene, 10 box queries, L0)
 
@@ -77,24 +77,6 @@ WeVisOne is used **planner-only**: on free-form prompts it deterministically rev
 - Verifier honesty depends on the VLM: a flawed overlay test case (mask covering ~89% of the object) is legitimately accepted — verdict quality should keep being audited on artifacts.
 
 ---
-
-## 🖼️ Interactive Demo (`app.py`)
-
-```powershell
-.venv\Scripts\activate.ps1
-python app.py            # http://127.0.0.1:7860
-python app.py --smoke-test   # headless: launch + pipeline + VRAM assert (< 7.0 GB) + clean shutdown
-```
-
-- Loads the **hybrid planner** (`WeVisOne-VL-2B` NF4 detection + `Qwen/Qwen3.5-2B` NF4 extraction/verification) and `EfficientViT-SAM-L0` **once at startup** as module-level singletons; peak VRAM ≈ **4.2 GB** (< 7.0 GB budget).
-- Pre-loaded multi-shape sample, custom image upload, preset multi-step instructions, and a `Enable Two-Level Embedding & Mask Cache` toggle.
-- Side-by-side Original vs Segmented output, JSON grounding plan, live telemetry (Planner/SAM/Verifier ms, encoder cache hit rate, mask cache hits, retries, peak VRAM) and the verified final answer.
-- Interactive demo runs are **not** logged to MLflow (telemetry is in-UI only, so benchmark history stays clean).
-
-![Gradio demo](docs/screenshots/app_demo.png)
-
----
-
 ## 🚀 Setup (Windows 10 / PowerShell)
 
 ```powershell
@@ -119,36 +101,21 @@ mlflow ui --backend-store-uri sqlite:///mlflow.db --workers 1 --port 5001
 
 ---
 
+## 🖼️ Interactive Demo (`app.py`)
 
-## 🤖 AI Assistant Context & Constraints (For Hermes / Coding Agents)
+```powershell
+.venv\Scripts\activate.ps1
+python app.py            # http://127.0.0.1:7860
+python app.py --smoke-test   # headless: launch + pipeline + VRAM assert (< 7.0 GB) + clean shutdown
+```
 
-When assisting with code generation, refactoring, or debugging in this repository, strictly adhere to the following constraints:
+- Loads the **hybrid planner** (`WeVisOne-VL-2B` NF4 detection + `Qwen/Qwen3.5-2B` NF4 extraction/verification) and `EfficientViT-SAM-L0` **once at startup** as module-level singletons; peak VRAM ≈ **4.2 GB** (< 7.0 GB budget).
+- Pre-loaded multi-shape sample, custom image upload, preset multi-step instructions, and a `Enable Two-Level Embedding & Mask Cache` toggle.
+- Side-by-side Original vs Segmented output, JSON grounding plan, live telemetry (Planner/SAM/Verifier ms, encoder cache hit rate, mask cache hits, retries, peak VRAM) and the verified final answer.
+- Interactive demo runs are **not** logged to MLflow (telemetry is in-UI only, so benchmark history stays clean).
 
-1. **Hardware & VRAM Ceiling (RTX 3050 — 8 GB VRAM, Windows 10 Pro):**
-   - Keep peak VRAM strictly **under 7.0 GB** (leaving ~1.0–1.5 GB for Windows OS and CUDA allocator headroom).
-   - Production (hybrid) co-location: `tencent/WeVisOne-VL-2B` (NF4, ~2.2 GB) + `Qwen/Qwen3.5-2B` (NF4, ~1.5 GB) + `EfficientViT-SAM-L0` (bfloat16, ~0.2 GB) — measured pipeline peak ≈ **4.2–4.5 GB**.
-   - Historical single-planner configs: `Qwen/Qwen3.5-2B` bfloat16 (~4.4 GB) or `Qwen/Qwen3.5-4B` NF4 (~3.8 GB) alongside `EfficientViT-SAM-L0`/`L1` (~0.2 GB) — Run 1–3 evidence.
-2. **Windows & HuggingFace `transformers >= 5.0` Rules:**
-   - Pass `use_kernels=False` in `from_pretrained(...)` on Windows to avoid missing Linux-only `triton` dependencies in Hub kernels.
-   - Inject a `sys.modules` stub for `efficientvit.models.nn.triton_rms_norm` before importing efficientvit on Windows to bypass unused Linux-only triton imports.
-   - Always call `dotenv.load_dotenv()` at entrypoints to pick up `HF_TOKEN`.
-   - Use `pathlib.Path` for all file paths.
-   - 4-bit loads (bitsandbytes NF4) require `device_map={"": 0}` — plain `.to(device)` does not work on quantized models.
-3. **Grounding Planner (hybrid) Rules:**
-   - `src/vision/wevisone_runtime.py` vendors the minimal detection pipeline from Tencent/WeVisOne-VL (Apache-2.0). Do NOT add the `wevisone_vl` package as a dependency: it pins `transformers==5.12.1` and would downgrade the environment.
-   - WeVisOne is planner-only (detection). It reverts to grounding-format output on any free-form prompt — never use it as the verifier.
-   - Both VLMs run 4-bit NF4; the mask-decoder sidecar path of WeVisOne is intentionally unused (EfficientViT-SAM stays the segmentation tool).
-4. **EfficientViT-SAM Caching Invariant:**
-   - Always hash incoming PIL images (`sha256` of bytes/shape) in `SegmentedMemoryCache` so `predictor.set_image(image)` is skipped on cache hits, directly reusing precomputed image features for subsequent box/point prompts.
-   - The Level-2 mask cache (`IoUAwareMaskCache` in `src/graph/vision_agent.py`) matches by Box IoU >= 0.90 and **must be invalidated when a self-correction retry re-runs the planner**, otherwise deterministic grounding reuses rejected masks and the retry becomes a no-op.
-5. **MLflow & Repo Hygiene (Windows Socket Rule):**
-   - Log all benchmark runs (`latency_ms`, `encoder_cache_hit_rate`, `peak_vram_gb`, `task_success_rate`) to `sqlite:///mlflow.db`.
-   - On Windows, whenever starting or documenting the MLflow tracking server, **always** pass `--workers 1` (e.g., `mlflow ui --backend-store-uri sqlite:///mlflow.db --workers 1 --port 5001`) because Uvicorn multi-worker socket sharing triggers `OSError: [WinError 10022]` on Windows.
-   - Exclude `models/`, `mlflow.db`, `mlruns/`, `eval_outputs/`, `.env`, and `.venv/` via `.gitignore`.
-   - Do NOT log interactive Gradio demo clicks to MLflow — telemetry is computed in-process and rendered in the UI only.
-   
-6. **Local Model Storage Rule (`./models`):**
-   - **Never** download model checkpoints to the global user cache (`~/.cache/huggingface` or `~/.cache/torch`). All model weights must be stored locally inside `<project_root>/models/`.
-   - **HuggingFace (`Qwen3.5` + `tencent/WeVisOne-VL-2B`):** Set `os.environ["HF_HOME"] = str(Path(__file__).resolve().parent / "models" / "hf_cache")` **before** importing `transformers` / `huggingface_hub` (or pass `cache_dir=MODELS_DIR / "hf_cache"` explicitly in `from_pretrained(...)`). First run downloads **~9 GB** total: `Qwen3.5-2B` (~4.4 GB), `WeVisOne-VL-2B` (~4.4 GB, includes the mask-decoder sidecar which stays unused) and `efficientvit_sam_l0.pt` (~133 MB).
-   - **EfficientViT-SAM Checkpoints:** Download and load `.pt` weights explicitly from `MODELS_DIR / "efficientvit_sam"` (e.g., `models/efficientvit_sam/efficientvit_sam_l0.pt`).
-   - **Git Hygiene:** Ensure `models/` is listed in `.gitignore` alongside `mlflow.db`, `mlruns/`, `.env`, and `.venv/`.
+![Gradio demo](docs/screenshots/app_demo.png)
+
+---
+
+
