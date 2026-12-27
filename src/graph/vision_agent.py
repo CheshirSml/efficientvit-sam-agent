@@ -159,7 +159,7 @@ def render_segmentation_overlay(
 
 
 def build_efficient_vision_agent(
-    vlm: Qwen35VisionPlanner,
+    vlm,
     sam_engine: CachedEfficientViTSAM,
     mask_cache: IoUAwareMaskCache | None = None,
 ):
@@ -167,6 +167,8 @@ def build_efficient_vision_agent(
     Собирает визуальный граф на базе LangGraph с двухуровневым кешированием и
     self-correction петлей: после верификатора условное ребро может вернуть
     управление в планировщик (максимум 1 retry) с пространственным feedback.
+    vlm — любой планировщик с duck-type интерфейсом
+    (plan_and_ground / verify_and_respond): Qwen35VisionPlanner или HybridVisionPlanner.
     """
     if mask_cache is None:
         mask_cache = IoUAwareMaskCache()
