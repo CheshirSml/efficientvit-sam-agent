@@ -27,23 +27,41 @@ class Qwen35VisionPlanner:
         self,
         model_name: str = "Qwen/Qwen3.5-2B",
         device: str = "cuda",
+        quantize_4bit: bool = False,
     ):
         self.model_name = model_name
         self.device = device
+        self.quantize_4bit = quantize_4bit
         HF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-        print(f"[VLM Backbone] Загрузка {model_name} (bfloat16) в {HF_CACHE_DIR}...")
+        dtype_note = "4-bit NF4" if quantize_4bit else "bfloat16"
+        print(f"[VLM Backbone] Загрузка {model_name} ({dtype_note}) в {HF_CACHE_DIR}...")
         self.processor = AutoProcessor.from_pretrained(
             model_name,
             cache_dir=str(HF_CACHE_DIR),
         )
-        self.model = AutoModelForImageTextToText.from_pretrained(
-            model_name,
+        load_kwargs: dict = dict(
             dtype=torch.bfloat16,
-            device_map=device,
             use_kernels=False,
             attn_implementation="sdpa",
             cache_dir=str(HF_CACHE_DIR),
+        )
+        if quantize_4bit:
+            from transformers import BitsAndBytesConfig
+
+            load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=torch.bfloat16,
+                bnb_4bit_use_double_quant=True,
+            )
+            # Для квантованной модели device_map обязателен (accelerate размещает слои)
+            load_kwargs["device_map"] = {"": 0}
+        else:
+            load_kwargs["device_map"] = device
+        self.model = AutoModelForImageTextToText.from_pretrained(
+            model_name,
+            **load_kwargs,
         )
         self.model.eval()
 
@@ -193,6 +211,74 @@ class Qwen35VisionPlanner:
             "raw_vlm_output": raw_output,
         }
         return plan, round(latency_ms, 2)
+
+    @torch.inference_mode()
+    def extract_action_and_labels(
+        self,
+        image: Image.Image,
+        user_query: str,
+        refine_feedback: str | None = None,
+    ) -> tuple[str, list[str], float]:
+        """
+        Быстрый вызов гибридного планировщика: извлекает действие
+        (highlight | blur_background | measure) и категориальные лейблы целевых
+        объектов. Сами боксы ищет детектор WeVisOne (см. detect_instances) —
+        поэтому координаты здесь не запрашиваются, вывод короткий и дешёвый.
+        """
+        system_prompt = (
+            "You extract segmentation targets from a user instruction about an image. "
+            'Output ONLY valid JSON with no extra text: '
+            '{"action": "highlight" | "blur_background" | "measure", "labels": ["object category", ...]}\n'
+            "One label per object category; plural wording (e.g. 'all red rectangles') means the "
+            "singular category label once ('red rectangle'). Keep each label short (1-3 words)."
+        )
+        instruction_text = f"Instruction: {user_query}"
+        if refine_feedback:
+            instruction_text += (
+                "\n\nA previous segmentation attempt FAILED visual verification:\n"
+                f"{refine_feedback}\nRe-extract the target labels considering this feedback."
+            )
+
+        messages = [
+            {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": image},
+                    {"type": "text", "text": instruction_text},
+                ],
+            },
+        ]
+        text_input = self.processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+        )
+        inputs = self.processor(
+            text=[text_input], images=list((image,)), padding=True, return_tensors="pt"
+        ).to(self.model.device)
+        t0 = time.perf_counter()
+        generated_ids = self.model.generate(**inputs, max_new_tokens=96, do_sample=False)
+        raw = self.processor.batch_decode(
+            generated_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True
+        )[0].strip()
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        parsed = self._extract_json_payload(raw)
+        action = str(parsed.get("action", "highlight"))
+        if action not in {"highlight", "blur_background", "measure"}:
+            action = "highlight"
+        labels: list[str] = []
+        for item in parsed.get("labels", []) if isinstance(parsed, dict) else []:
+            if isinstance(item, str) and item.strip():
+                labels.append(item.strip())
+        if not labels:
+            # Fallback: действие по ключевым словам, лейблы пусты —
+            # верификатор честно отметит отсутствие объектов (возможен retry).
+            q = user_query.lower()
+            if "blur" in q:
+                action = "blur_background"
+            elif "measure" in q or "area" in q:
+                action = "measure"
+        return action, labels, latency_ms
 
     @torch.inference_mode()
     def verify_and_respond(

@@ -18,6 +18,8 @@ from dotenv import load_dotenv
 
 from src.vision.sam_engine import CachedEfficientViTSAM
 from src.vision.vlm_backbone import Qwen35VisionPlanner
+from src.vision.hybrid_planner import HybridVisionPlanner
+from src.vision.wevisone_runtime import load_wevisone_planner
 from src.graph.vision_agent import build_efficient_vision_agent
 
 load_dotenv()
@@ -60,8 +62,7 @@ def run_agent_evaluation(
     mlflow.set_tracking_uri("sqlite:///mlflow.db")
     mlflow.set_experiment("EfficientML_EfficientViT_SAM_Agent")
 
-    print("[Init] Загрузка VLM-планировщика (Qwen3.5-2B) в ./models...")
-    vlm = Qwen35VisionPlanner(model_name=vlm_model_name, device=device)
+    print("[Init] Планировщики собираются по-ран внутри цикла конфигураций (qwen / hybrid).")
 
     scene_image = create_multi_object_test_scene()
     artifacts_dir = PROJECT_ROOT / "eval_outputs"
@@ -77,12 +78,13 @@ def run_agent_evaluation(
     ]
 
     configs = [
-        ("Agent_Run_1_No_SAM_Cache", False),
-        ("Agent_Run_2_Cached_Embeddings_And_Masks", True),
-        ("Agent_Run_3_NativeGrounding_And_IoUCache", True),
+        ("Agent_Run_1_No_SAM_Cache", False, "qwen"),
+        ("Agent_Run_2_Cached_Embeddings_And_Masks", True, "qwen"),
+        ("Agent_Run_3_NativeGrounding_And_IoUCache", True, "qwen"),
+        ("Agent_Run_4_WeVisOne_Hybrid_Planner", True, "hybrid"),
     ]
 
-    for run_idx, (run_name, enable_cache) in enumerate(configs, start=1):
+    for run_idx, (run_name, enable_cache, planner_mode) in enumerate(configs, start=1):
         if only_runs and run_idx not in only_runs:
             continue
         gc.collect()
@@ -90,8 +92,20 @@ def run_agent_evaluation(
         torch.cuda.reset_peak_memory_stats()
 
         print(f"\n{'='*70}")
-        print(f"Запуск End-to-End оценки: {run_name} (enable_cache={enable_cache})")
+        print(f"Запуск End-to-End оценки: {run_name} (enable_cache={enable_cache}, planner={planner_mode})")
         print(f"{'='*70}")
+
+        # Планировщик собирается по-ран: bf16- и NF4-модели не держим в VRAM одновременно
+        if planner_mode == "hybrid":
+            qwen_vlm = Qwen35VisionPlanner(model_name=vlm_model_name, device=device, quantize_4bit=True)
+            wv_model, wv_processor = load_wevisone_planner(device=device)
+            vlm = HybridVisionPlanner(qwen_vlm, wv_model, wv_processor)
+            planner_desc = f"hybrid: WeVisOne-VL-2B NF4 (detection) + {vlm_model_name} NF4 (labels+verify)"
+            dtype_desc = "NF4 + bfloat16 SAM"
+        else:
+            vlm = Qwen35VisionPlanner(model_name=vlm_model_name, device=device)
+            planner_desc = f"{vlm_model_name} bfloat16 (grounding + verify)"
+            dtype_desc = "bfloat16"
 
         sam_engine = CachedEfficientViTSAM(
             model_name=sam_model_name,
@@ -104,7 +118,9 @@ def run_agent_evaluation(
             mlflow.log_params({
                 "vlm_model": vlm_model_name,
                 "sam_model": sam_model_name,
-                "dtype": "bfloat16",
+                "planner_mode": planner_mode,
+                "planner": planner_desc,
+                "dtype": dtype_desc,
                 "sam_cache_enabled": enable_cache,
                 "num_turns": len(conversation_queries),
             })
@@ -215,6 +231,13 @@ def run_agent_evaluation(
                 "min_sam_iou_score": round(min_sam_iou_score, 3),
                 "planner_retries_total": total_planner_retries,
             })
+
+        # Освобождаем VRAM перед следующей конфигурацией (bf16/NF4 не совмещаются)
+        del agent_app, sam_engine, vlm
+        if planner_mode == "hybrid":
+            del qwen_vlm, wv_model, wv_processor
+        gc.collect()
+        torch.cuda.empty_cache()
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
