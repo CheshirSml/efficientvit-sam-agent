@@ -1,7 +1,7 @@
 # Efficient Visual Agent Workflows with EfficientViT-SAM & Qwen3.5
 
 > **Project Context:** Implementation of **Project 3 (Build efficient agent workflows with EfficientViT-SAM)** from the [MIT EfficientML.ai](https://efficientml.ai) curriculum.  
-> **Goal:** Integrate `EfficientViT-SAM` as a high-speed visual segmentation tool inside a stateful **LangGraph** agent powered by a local **Qwen3.5** multimodal model, featuring intermediate image-embedding caching and visual self-verification within a strict **8 GB VRAM** budget.
+> **Goal:** Integrate `EfficientViT-SAM` as a high-speed visual segmentation tool inside a stateful **LangGraph** agent powered by a local **hybrid VLM planner** — `WeVisOne-VL-2B` (NF4) for precise multi-instance detection plus `Qwen3.5-2B` (NF4) for action/label extraction and visual self-verification — with two-level caching (encoder embeddings + IoU-aware masks) inside a strict **8 GB VRAM** budget.
 
 ---
 
@@ -11,12 +11,12 @@
 [User Image + Multi-Step Task]
               │
               ▼
-┌───────────────────────────┐      1. Detect & Plan (bbox_2d)          ┌──────────────────────────────┐
-│  LangGraph Node 1:        │ ───────────────────────────────────────► │  LangGraph Node 2:           │
-│  vlm_planner_node         │                                          │  efficientvit_sam_tool       │
-│  (Qwen3.5-2B / 4B-4bit)   │ ◄──── retry (max 1, with verifier ────── │  (Cached Image Encoder +     │
-└───────────────────────────┘        feedback) ───────────────────────  │   Fast Mask Decoder)         │
-              │                                                          └──────────────────────────────┘
+┌───────────────────────────┐  1. Extract action+labels (Qwen NF4)   ┌──────────────────────────────┐
+│  LangGraph Node 1:        │  2. Detect instances (WeVisOne NF4) ─► │  LangGraph Node 2:           │
+│  vlm_planner_node         │                                        │  efficientvit_sam_tool       │
+│  (Hybrid: WeVisOne-VL-2B  │ ◄── retry (max 1, with verifier ────── │  (Cached Image Encoder +     │
+│   + Qwen3.5-2B, both NF4) │      feedback) ─────────────────────── │   Fast Mask Decoder)         │
+└───────────────────────────┘                                        └──────────────────────────────┘
               ▼
 ┌───────────────────────────┐
 │  LangGraph Node 3:        │ ──► Visual Verification & Final Answer (Gradio + MLflow Telemetry)
@@ -33,6 +33,7 @@
 4. **End-to-End Benchmarks in MLflow:** compare end-to-end multi-step latency, throughput, mask quality, and peak VRAM across:
    - `EfficientViT-SAM` without feature reuse
    - `EfficientViT-SAM` **with two-level caching** (our full LangGraph pipeline)
+   - planner variants: pure `Qwen3.5-2B` grounding (Run 3) vs the **hybrid WeVisOne planner** (Run 4)
 
 ---
 
@@ -106,7 +107,9 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu132
 # 2. Install project dependencies (including MIT EfficientViT)
 pip install -r requirements.txt
 
-# 3. Create local weights directory (ignored by git)
+# 3. Create local weights directory (ignored by git).
+#    First run downloads ~9 GB: Qwen3.5-2B, tencent/WeVisOne-VL-2B (planner)
+#    and efficientvit_sam_l0.pt — all stored locally under ./models
 mkdir models -Force
 
 
@@ -117,13 +120,14 @@ mlflow ui --backend-store-uri sqlite:///mlflow.db --workers 1 --port 5001
 ---
 
 
-🤖 AI Assistant Context & Constraints (For Hermes / Coding Agents)
+## 🤖 AI Assistant Context & Constraints (For Hermes / Coding Agents)
 
 When assisting with code generation, refactoring, or debugging in this repository, strictly adhere to the following constraints:
 
 1. **Hardware & VRAM Ceiling (RTX 3050 — 8 GB VRAM, Windows 10 Pro):**
    - Keep peak VRAM strictly **under 7.0 GB** (leaving ~1.0–1.5 GB for Windows OS and CUDA allocator headroom).
-   - Co-locate `Qwen/Qwen3.5-2B` (`bfloat16`, ~4.4 GB VRAM) or `Qwen/Qwen3.5-4B` (`4-bit NF4`, ~3.8 GB VRAM) alongside `EfficientViT-SAM-L0` / `L1` (~0.2 GB VRAM) on `cuda`. Total footprint stays comfortably around **~4.5–5.2 GB VRAM**.
+   - Production (hybrid) co-location: `tencent/WeVisOne-VL-2B` (NF4, ~2.2 GB) + `Qwen/Qwen3.5-2B` (NF4, ~1.5 GB) + `EfficientViT-SAM-L0` (bfloat16, ~0.2 GB) — measured pipeline peak ≈ **4.2–4.5 GB**.
+   - Historical single-planner configs: `Qwen/Qwen3.5-2B` bfloat16 (~4.4 GB) or `Qwen/Qwen3.5-4B` NF4 (~3.8 GB) alongside `EfficientViT-SAM-L0`/`L1` (~0.2 GB) — Run 1–3 evidence.
 2. **Windows & HuggingFace `transformers >= 5.0` Rules:**
    - Pass `use_kernels=False` in `from_pretrained(...)` on Windows to avoid missing Linux-only `triton` dependencies in Hub kernels.
    - Inject a `sys.modules` stub for `efficientvit.models.nn.triton_rms_norm` before importing efficientvit on Windows to bypass unused Linux-only triton imports.
@@ -143,8 +147,8 @@ When assisting with code generation, refactoring, or debugging in this repositor
    - Exclude `models/`, `mlflow.db`, `mlruns/`, `eval_outputs/`, `.env`, and `.venv/` via `.gitignore`.
    - Do NOT log interactive Gradio demo clicks to MLflow — telemetry is computed in-process and rendered in the UI only.
    
-5. **Local Model Storage Rule (`./models`):**
+6. **Local Model Storage Rule (`./models`):**
    - **Never** download model checkpoints to the global user cache (`~/.cache/huggingface` or `~/.cache/torch`). All model weights must be stored locally inside `<project_root>/models/`.
-   - **HuggingFace (`Qwen3.5`):** Set `os.environ["HF_HOME"] = str(Path(__file__).resolve().parent / "models" / "hf_cache")` **before** importing `transformers` / `huggingface_hub` (or pass `cache_dir=MODELS_DIR / "hf_cache"` explicitly in `from_pretrained(...)`).
+   - **HuggingFace (`Qwen3.5` + `tencent/WeVisOne-VL-2B`):** Set `os.environ["HF_HOME"] = str(Path(__file__).resolve().parent / "models" / "hf_cache")` **before** importing `transformers` / `huggingface_hub` (or pass `cache_dir=MODELS_DIR / "hf_cache"` explicitly in `from_pretrained(...)`). First run downloads **~9 GB** total: `Qwen3.5-2B` (~4.4 GB), `WeVisOne-VL-2B` (~4.4 GB, includes the mask-decoder sidecar which stays unused) and `efficientvit_sam_l0.pt` (~133 MB).
    - **EfficientViT-SAM Checkpoints:** Download and load `.pt` weights explicitly from `MODELS_DIR / "efficientvit_sam"` (e.g., `models/efficientvit_sam/efficientvit_sam_l0.pt`).
    - **Git Hygiene:** Ensure `models/` is listed in `.gitignore` alongside `mlflow.db`, `mlruns/`, `.env`, and `.venv/`.
