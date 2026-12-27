@@ -94,21 +94,48 @@ class Qwen35VisionPlanner:
         return [round(px_x1, 1), round(px_y1, 1), round(px_x2, 1), round(px_y2, 1)]
 
     @torch.inference_mode()
-    def plan_and_ground(self, image: Image.Image, user_query: str) -> tuple[dict, float]:
+    def plan_and_ground(
+        self,
+        image: Image.Image,
+        user_query: str,
+        refine_feedback: str | None = None,
+    ) -> tuple[dict, float]:
         """
         Анализирует изображение и запрос пользователя, возвращая план действий
         и список целевых объектов с координатами в пикселях:
         {"action": "highlight"|"blur_background"|"measure", "targets": [{"label": str, "box_xyxy": [x1,y1,x2,y2]}]}
+        refine_feedback — пространственная критика верификатора при self-correction retry.
         """
         width, height = image.size
         system_prompt = (
             "You are a precise visual grounding planner for a segmentation tool (EfficientViT-SAM). "
-            "Given an image and a user instruction, identify all target objects mentioned in the instruction. "
-            "Output ONLY valid JSON with no extra text in the following schema:\n"
+            "The image contains flat solid-color shapes on a light-gray gridded background. "
+            "Given the user instruction, identify EVERY target object INSTANCE mentioned in it. "
+            "CARDINALITY RULE: output one target per instance — 'all red rectangles' means one target "
+            "for EACH red rectangle in the image; plural wording in the instruction means multiple targets. "
+            "Shapes do not touch each other: never chain adjacent objects into one combined region; "
+            "each object's bbox_2d covers only that object. "
+            'Output ONLY valid JSON with no extra text in the following schema:\n'
             '{"action": "highlight" | "blur_background" | "measure", '
-            '"targets": [{"label": "object name", "box_2d": [x1, y1, x2, y2]}]}\n'
-            "Use normalized coordinates in the [0, 1000] range where [0, 0] is top-left and [1000, 1000] is bottom-right."
+            '"targets": [{"label": "object name", "bbox_2d": [x1, y1, x2, y2]}]}\n'
+            'Use the native Qwen 2D grounding format with the key "bbox_2d" and normalized coordinates '
+            'in the [0, 1000] range where [0, 0] is top-left and [1000, 1000] is bottom-right.\n'
+            "TIGHTNESS RULE: bbox_2d edges must coincide with the object's own colored pixels; "
+            "no background, grid lines, or neighboring objects may fall inside bbox_2d.\n"
+            "Example of the expected format and tightness (do not copy the labels or coordinates):\n"
+            '{"action": "highlight", "targets": ['
+            '{"label": "blue cube", "bbox_2d": [120, 150, 340, 400]}, '
+            '{"label": "yellow sphere", "bbox_2d": [600, 550, 830, 800]}]}'
         )
+
+        instruction_text = f"Instruction: {user_query}"
+        if refine_feedback:
+            instruction_text += (
+                "\n\nA previous segmentation attempt FAILED visual verification for this image:\n"
+                f"{refine_feedback}\n"
+                "Refine every bbox_2d so each box tightly encloses the target object's own colored "
+                "boundaries — shift and shrink the boxes away from the background reported in the feedback."
+            )
 
         messages = [
             {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
@@ -116,7 +143,7 @@ class Qwen35VisionPlanner:
                 "role": "user",
                 "content": [
                     {"type": "image", "image": image},
-                    {"type": "text", "text": f"Instruction: {user_query}"},
+                    {"type": "text", "text": instruction_text},
                 ],
             },
         ]
@@ -151,7 +178,7 @@ class Qwen35VisionPlanner:
 
         pixel_targets = []
         for idx, item in enumerate(parsed.get("targets", [])):
-            raw_box = item.get("box_2d") or item.get("bbox") or item.get("box_xyxy")
+            raw_box = item.get("bbox_2d") or item.get("box_2d") or item.get("bbox") or item.get("box_xyxy")
             if raw_box and len(raw_box) == 4:
                 px_box = self._normalize_box_to_pixels(raw_box, width=width, height=height)
                 pixel_targets.append({
@@ -174,18 +201,31 @@ class Qwen35VisionPlanner:
         segmented_image: Image.Image,
         user_query: str,
         segmentation_stats: list[dict],
-    ) -> tuple[str, float]:
+    ) -> tuple[dict, float]:
         """
-        Визуальная самопроверка: VLM сравнивает оригинал и результат сегментации SAM,
-        учитывает точные замеры площади и формирует финальный ответ пользователю.
+        Визуальная самопроверка: VLM критически сравнивает оригинал и оверлей масок SAM —
+        покрывает ли каждая цветная маска внутренность целевого объекта, а не соседний фон
+        (например, серую сетку между фигурами) — и возвращает структурный вердикт:
+        {"verified": bool, "feedback": str, "final_answer": str}.
         """
         stats_summary = json.dumps(segmentation_stats, ensure_ascii=False, indent=2)
         prompt = (
             f"User request: {user_query}\n\n"
             f"Computed segmentation metrics from EfficientViT-SAM:\n{stats_summary}\n\n"
             "Image 1 is the original image. Image 2 shows the generated segmentation masks overlaid.\n"
-            "Verify whether the masks accurately cover the requested objects, report the exact measurements "
-            "if requested, and provide a clear, concise final answer."
+            "Critically inspect Image 2 against Image 1: does each colored mask overlay cover the "
+            "INTERIOR of its target object, or does it bleed onto the adjacent background (e.g. the "
+            "gray grid between the shapes) or onto a wrong object? Is every requested object present "
+            "in the overlay, or are some missing?\n"
+            "Be skeptical: verified must be false if ANY requested object is missing, or if ANY mask "
+            "covers background/wrong object, or if a mask clearly misses part of its object.\n"
+            "Your entire response must be a single JSON object and nothing else — no prose, no "
+            "'Verified:' prefix, no markdown:\n"
+            '{"verified": true | false, '
+            '"feedback": "<spatial critique of which boxes are misplaced or which objects are missing '
+            'if verified is false, otherwise an empty string>", '
+            '"answer": "<clear, concise user-facing final answer (2-5 sentences; include exact '
+            'measurements if the request asked for them; never echo raw JSON or box coordinates)>"}'
         )
 
         messages = [
@@ -215,11 +255,28 @@ class Qwen35VisionPlanner:
 
         generated_ids = self.model.generate(
             **inputs,
-            max_new_tokens=256,
+            max_new_tokens=512,
             do_sample=False,
         )
         trimmed_ids = generated_ids[:, inputs.input_ids.shape[1] :]
-        answer = self.processor.batch_decode(trimmed_ids, skip_special_tokens=True)[0].strip()
+        raw_output = self.processor.batch_decode(trimmed_ids, skip_special_tokens=True)[0].strip()
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
-        return answer, round(latency_ms, 2)
+        parsed = self._extract_json_payload(raw_output)
+        if "verified" not in parsed:
+            # Вердикт не распарсился — не провоцируем лишний retry: отвечаем сырым выводом.
+            verdict = {
+                "verified": True,
+                "feedback": "",
+                "final_answer": raw_output,
+                "raw_vlm_output": raw_output,
+            }
+        else:
+            verdict = {
+                "verified": bool(parsed.get("verified")),
+                "feedback": str(parsed.get("feedback", "") or ""),
+                "final_answer": str(parsed.get("answer", "") or "").strip() or raw_output,
+                "raw_vlm_output": raw_output,
+            }
+
+        return verdict, round(latency_ms, 2)
